@@ -1,0 +1,18 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+logs/
+.superpowers/
+# credential files never belong in the repo
+*credentials*.json
+*service-account*.json
+*-token.json
+client_secret*.json
+*.pem
+*.p8
+secrets/
+
+# built from the private client list for the leak test; never in the repo
+tests/private_client_names.txt

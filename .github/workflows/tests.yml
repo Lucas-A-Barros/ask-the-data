@@ -1,0 +1,21 @@
+# The unit tests on every push and pull request. They need no account, key or network:
+# the live, Snowflake and private-data tests are deselected by pyproject.toml's addopts.
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uv sync --frozen
+      - run: uv run pytest -q

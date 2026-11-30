@@ -1,0 +1,40 @@
+[project]
+name = "askdata"
+version = "0.1.0"
+description = "An agent that answers plain-language questions about business data"
+requires-python = ">=3.12"
+dependencies = [
+    "pyyaml>=6",
+    "python-dotenv>=1",
+    "duckdb>=1",
+    "sqlglot>=25",
+    "psycopg[binary]>=3.2",
+    "google-api-python-client>=2.202.0",
+    "google-auth>=2.63.1",
+    "tzdata>=2026.6",
+    "google-auth-oauthlib>=1.5.0",
+    "anthropic>=2.14.0",
+    "slack-bolt>=1.30.0",
+    "mcp>=2.3.0",
+    "snowflake-connector-python>=5.2.0",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["engine/askdata"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["engine", "tests", "profiles/demo", "scripts"]
+addopts = "-m 'not live and not snowflake'"
+markers = [
+    "live: needs real credentials (sheet, Postgres, Claude API)",
+    "snowflake: needs a Snowflake account",
+    "private: reads the private profile folder; left out of the public export",
+]

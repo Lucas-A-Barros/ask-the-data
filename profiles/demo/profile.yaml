@@ -1,0 +1,16 @@
+name: demo
+
+# Synthetic data from generate.py; no spreadsheet, no private database.
+refresh_minutes: 10080  # loaded by hand with load_snowflake.py; answers warn when the load is two weeks old
+timezone: America/Sao_Paulo
+
+targets:
+  quarter_revenue_usd: 400000
+  reactivations_per_month: 20
+
+glossary: |
+  Use these terms: the services are Direct Hire, RPO and Staffing.
+  Say "Talent Partner", never "recruiter". Say "Latin America", never "LatAm".
+  Say "kickoff call", "presentation" (of candidates) and "match quality".
+  The data labels services with internal names (contingency, staffing, rpo);
+  in answers use Direct Hire, Staffing and RPO, without the internal name.

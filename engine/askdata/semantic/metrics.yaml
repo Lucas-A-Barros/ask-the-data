@@ -1,0 +1,481 @@
+# The metric catalog. One entry per metric.
+#
+# SQL is DuckDB dialect with :name placeholders; it is translated for other
+# engines when it runs. Every metric takes an inclusive window: :start to :end.
+#
+# kind: scalar -> the SQL returns one row with a "value" column
+# kind: rows   -> the SQL returns several rows (a split or a list)
+# freshness: event    -> final as soon as it happens (revenue, counts)
+#            maturing -> a rate that keeps moving for ~90 days (conversion)
+
+metrics:
+
+  revenue:
+    description: >
+      All revenue in the window, split by service. Contingency (Direct Hire
+      fees, including retainers) counts on the Closed Date, the day the offer
+      was accepted. Staffing counts the profit of each contractor-month, in
+      the month the work was done. RPO counts the monthly fee. A staffing or
+      RPO month counts in full as soon as the window reaches it.
+    source: Master Dash
+    unit: usd
+    kind: rows
+    value_row: {service: total}
+    freshness: event
+    params:
+      start: {type: date}
+      end: {type: date}
+    sql: |
+      with parts as (
+        select 'contingency' as service, coalesce(sum(usd_revenue), 0) as value, 1 as ord
+        from placements
+        where closed_date between :start and :end
+        union all
+        select 'staffing', coalesce(sum(profit), 0), 2
+        from staffing_months
+        where make_date(cast(year as int), cast(month as int), 1)
+              between date_trunc('month', :start) and :end
+        union all
+        select 'rpo', coalesce(sum(monthly_fee_usd), 0), 3
+        from rpo_months
+        where make_date(cast(year as int), cast(month as int), 1)
+              between date_trunc('month', :start) and :end
+      ),
+      with_total as (
+        select service, value, ord from parts
+        union all
+        select 'total', sum(value), 4 from parts
+      )
+      select service, value from with_total order by ord
+    history_sql: |
+      with monthly as (
+        select date_trunc('month', closed_date) as month_start, usd_revenue as value
+        from placements
+        union all
+        select make_date(cast(year as int), cast(month as int), 1), profit
+        from staffing_months
+        union all
+        select make_date(cast(year as int), cast(month as int), 1), monthly_fee_usd
+        from rpo_months
+      )
+      select cast(month_start as date) as month_start, sum(value) as value
+      from monthly
+      where month_start >= date_trunc('month', :start) - interval '12' month
+        and month_start < date_trunc('month', :start)
+      group by month_start
+      order by month_start
+
+  report_revenue:
+    description: >
+      Revenue the way the weekly report counts it, from the revenue tracker:
+      rows with status Already Started, Signed Contract, Retainer or Staffing -
+      Current, on the month tabs from the start's month to the end's month,
+      whose close date is on or before the end date. A Staffing row is a
+      contractor's month and counts in full on its month's tab. The tracker
+      has no RPO. Use this for quarter-to-date revenue; use revenue for single
+      months and years, RPO, and the split by service.
+    source: Revenue tracker
+    unit: usd
+    kind: rows
+    value_row: {status: total}
+    freshness: event
+    caveat: >
+      From the revenue tracker, the source of the weekly report. The revenue
+      metric (Master Dash) can trail it during the month.
+    params:
+      start: {type: date}
+      end: {type: date}
+    sql: |
+      with parts as (
+        select lower(trim(status)) as status, sum(revenue_usd) as value
+        from month_tracker
+        where tab_month between date_trunc('month', :start) and :end
+          and close_date <= :end
+          and lower(trim(status)) in ('already started', 'signed contract', 'retainer', 'staffing - current')
+        group by lower(trim(status))
+      )
+      select status, value from parts
+      union all
+      select 'total', coalesce(sum(value), 0) from parts
+
+  new_clients:
+    description: >
+      Clients whose first-ever role was opened in the window (by Request
+      date). A client that opens several roles at once is still one new
+      client; the roles are listed. A client whose first role in the data is
+      marked "Reactivated" worked with us before the records start, so it is
+      an existing client, not a new one. The company's own internal hiring
+      is not a client.
+    source: Master Dash
+    unit: count
+    kind: rows
+    freshness: event
+    params:
+      start: {type: date}
+      end: {type: date}
+    sql: |
+      with first_role as (
+        select client, min(request_date) as first_request
+        from roles
+        where client not in (select client from internal_clients)
+        group by client
+      ),
+      known_before as (
+        select distinct r.client
+        from roles r
+        join first_role f on f.client = r.client and r.request_date = f.first_request
+        where lower(trim(coalesce(r.new_or_reactivated, ''))) like 'reactivated%'
+      )
+      select r.client,
+             count(*) as roles_opened,
+             string_agg(r.role_title, ', ') as role_titles
+      from roles r
+      join first_role f on f.client = r.client
+      where f.first_request between :start and :end
+        and r.request_date between :start and :end
+        and r.client not in (select client from known_before)
+      group by r.client
+      order by r.client
+
+  reactivations:
+    description: >
+      Roles reopened by existing clients in the window, by Request date. Counts
+      the roles the data marks "Reactivated" (category new_role_existing_client)
+      or "Reactivated - On Hold" (category reactivated_from_on_hold: a role
+      paused earlier and entered again with a new Request date). Guarantee
+      replacements are excluded. The monthly target is 20.
+    source: Master Dash
+    unit: count
+    kind: rows
+    freshness: event
+    caveat: >
+      Roles reopened from On Hold are marked "Reactivated - On Hold" from
+      2026-11-27 on; earlier ones show as new roles from existing clients.
+    params:
+      start: {type: date}
+      end: {type: date}
+    sql: |
+      select client,
+             role_title,
+             expected_payout_usd as fee_usd,
+             request_date,
+             case when lower(new_or_reactivated) like '%on hold%' then 'reactivated_from_on_hold'
+                  else 'new_role_existing_client' end as category
+      from roles
+      where not coalesce(is_guarantee, false)
+        and lower(trim(coalesce(new_or_reactivated, ''))) like 'reactivated%'
+        and request_date between :start and :end
+      order by request_date, client, role_title
+
+  placements_count:
+    description: >
+      Placements in the window, by Closed Date (offer accepted). Only rows
+      marked as a placement event count; retainers are revenue, not placements.
+    source: Master Dash
+    unit: count
+    kind: scalar
+    freshness: event
+    params:
+      start: {type: date}
+      end: {type: date}
+    sql: |
+      select count(*) as value
+      from placements
+      where is_placement_event
+        and closed_date between :start and :end
+
+  new_roles:
+    description: >
+      Roles opened in the window, by Request date. Guarantee replacements
+      and the company's own internal hiring are excluded.
+    source: Master Dash
+    unit: count
+    kind: scalar
+    freshness: event
+    params:
+      start: {type: date}
+      end: {type: date}
+    sql: |
+      select count(*) as value
+      from roles
+      where not coalesce(is_guarantee, false)
+        and client not in (select client from internal_clients)
+        and request_date between :start and :end
+
+  confirmed_final_stages:
+    description: >
+      Revenue from candidates in the late stages of hiring who have not closed
+      yet: status Pending Offer or Final Stages on the month tracker's tab for
+      the month of the as-of date. An accepted offer is not counted here: it is
+      already closed revenue.
+    source: Revenue tracker
+    unit: usd
+    kind: scalar
+    freshness: event
+    caveat: >
+      Estimate: the tracker keeps only today's statuses, so for a past date
+      this shows who is in final stages now, not who was then.
+    params:
+      end: {type: date}
+    sql: |
+      select coalesce(sum(revenue_usd), 0) as value,
+             count(*) as candidates,
+             string_agg(client || ' (' || role_title || ', ' || status || ')', '; ') as detail
+      from month_tracker
+      where tab_month = date_trunc('month', :end)
+        and lower(trim(status)) in ('pending offer', 'final stages')
+
+  # --- second wave -------------------------------------------------------------
+
+  revenue_by_month:
+    description: >
+      Revenue per calendar month, split by service, for every month from the
+      start's month to the end's month. Same rules as revenue: Direct Hire
+      (contingency, retainers included) by Closed Date up to the end date,
+      Staffing profit and the RPO fee by the month of service.
+    source: Master Dash
+    unit: usd
+    kind: rows
+    freshness: event
+    params:
+      start: {type: date}
+      end: {type: date}
+    sql: |
+      with parts as (
+        select date_trunc('month', closed_date) as month_start,
+               usd_revenue as contingency, 0.0 as staffing, 0.0 as rpo
+        from placements
+        where closed_date between :start and :end
+        union all
+        select make_date(cast(year as int), cast(month as int), 1), 0.0, profit, 0.0
+        from staffing_months
+        where make_date(cast(year as int), cast(month as int), 1) between date_trunc('month', :start) and :end
+        union all
+        select make_date(cast(year as int), cast(month as int), 1), 0.0, 0.0, monthly_fee_usd
+        from rpo_months
+        where make_date(cast(year as int), cast(month as int), 1) between date_trunc('month', :start) and :end
+      )
+      select cast(month_start as date) as month,
+             coalesce(sum(contingency), 0) as contingency,
+             coalesce(sum(staffing), 0) as staffing,
+             coalesce(sum(rpo), 0) as rpo,
+             coalesce(sum(contingency), 0) + coalesce(sum(staffing), 0) + coalesce(sum(rpo), 0) as total
+      from parts
+      group by month_start
+      order by month_start
+
+  revenue_by_channel:
+    description: >
+      Direct Hire and Staffing revenue in the window by the client's
+      acquisition channel (from the client master list). RPO is left out, as
+      in every breakdown. Clients missing from the master list show as
+      "Undefined", so no revenue disappears.
+    source: Master Dash
+    caveat: >
+      Checked against the reporting sheet's channel breakdown for 2026: the
+      total matches to the dollar; one client's revenue is filed under a
+      different channel there than in the client list.
+    unit: usd
+    kind: rows
+    freshness: event
+    params:
+      start: {type: date}
+      end: {type: date}
+    sql: |
+      with parts as (
+        select client, usd_revenue as contingency, 0.0 as staffing
+        from placements
+        where closed_date between :start and :end
+        union all
+        select client, 0.0, profit
+        from staffing_months
+        where make_date(cast(year as int), cast(month as int), 1) between date_trunc('month', :start) and :end
+      )
+      select coalesce(c.acquisition_channel, 'Undefined') as channel,
+             coalesce(sum(p.contingency), 0) as contingency,
+             coalesce(sum(p.staffing), 0) as staffing,
+             coalesce(sum(p.contingency), 0) + coalesce(sum(p.staffing), 0) as total
+      from parts p
+      left join clients c on trim(c.client_name) = trim(p.client)
+      group by 1
+      order by total desc, channel
+
+  clients_new_vs_returning:
+    description: >
+      Clients active in the window (opened at least one role that is not a
+      guarantee replacement), split into new
+      (first-ever role in the window) and returning (worked with us before).
+      New plus returning is all active clients. A client whose first role in
+      the data is marked "Reactivated" counts as returning.
+    source: Master Dash
+    unit: count
+    kind: rows
+    freshness: event
+    params:
+      start: {type: date}
+      end: {type: date}
+    sql: |
+      with first_role as (
+        select client, min(request_date) as first_request
+        from roles
+        where client not in (select client from internal_clients)
+        group by client
+      ),
+      known_before as (
+        select distinct r.client
+        from roles r
+        join first_role f on f.client = r.client and r.request_date = f.first_request
+        where lower(trim(coalesce(r.new_or_reactivated, ''))) like 'reactivated%'
+      ),
+      active as (
+        select distinct r.client,
+               (f.first_request between :start and :end
+                and r.client not in (select client from known_before)) as is_new
+        from roles r
+        join first_role f on f.client = r.client
+        where r.request_date between :start and :end
+          and not coalesce(r.is_guarantee, false)
+      )
+      select count(*) as active_clients,
+             count(*) filter (where is_new) as new_clients,
+             count(*) filter (where not is_new) as returning_clients
+      from active
+
+  conversion_rate:
+    description: >
+      Of the roles opened in the window (by Request date, guarantees left
+      out), the percentage that got at least one placement. Recent windows
+      read low: a role can take about 90 days to fill. The target is 55%.
+    source: Master Dash
+    unit: pct
+    kind: scalar
+    freshness: maturing
+    caveat: >
+      Placements are not linked to roles in the data, so a role counts as
+      filled when the same client has a placement for the same role title,
+      closed after the role opened. This matches the reporting sheet's own
+      conversion figures in most months and is within one or two roles in the
+      others.
+    params:
+      start: {type: date}
+      end: {type: date}
+    sql: |
+      with opened as (
+        select r.client, r.role_title, r.request_date
+        from roles r
+        where not coalesce(r.is_guarantee, false)
+          and r.request_date between :start and :end
+      ),
+      scored as (
+        select o.*,
+               exists (
+                 select 1 from placements p
+                 where p.is_placement_event
+                   and p.client = o.client
+                   and lower(trim(p.candidate_role)) = lower(trim(o.role_title))
+                   and p.closed_date >= o.request_date
+               ) as converted
+        from opened o
+      )
+      select count(*) as roles_opened,
+             count(*) filter (where converted) as roles_converted,
+             case when count(*) = 0 then null
+                  else round(100.0 * count(*) filter (where converted) / count(*), 1) end as value
+      from scored
+
+  pipeline_value:
+    description: >
+      The open pipeline right now: roles with status Open (guarantees left
+      out), their expected payout, and what is expected to close at three
+      close rates: 15% (conservative), 25% (expected) and 35% (optimistic).
+      This is a snapshot of today; it cannot be rebuilt for a past date.
+    source: Master Dash
+    unit: usd
+    kind: rows
+    freshness: event
+    sql: |
+      with open_roles as (
+        select coalesce(expected_payout_usd, 0) as payout
+        from roles
+        where lower(trim(status)) = 'open'
+          and not coalesce(is_guarantee, false)
+      )
+      select count(*) as open_roles,
+             coalesce(sum(payout), 0) as open_pipeline_usd,
+             round(coalesce(sum(payout), 0) * 0.15, 0) as conservative_usd,
+             round(coalesce(sum(payout), 0) * 0.25, 0) as expected_usd,
+             round(coalesce(sum(payout), 0) * 0.35, 0) as optimistic_usd
+      from open_roles
+
+  placements_by_talent_partner:
+    description: >
+      Placements and Direct Hire revenue in the window per Talent Partner (the
+      account manager who owns the role end to end), by Closed Date. Revenue
+      includes retainers; the placement count does not.
+    source: Master Dash
+    unit: count
+    kind: rows
+    freshness: event
+    params:
+      start: {type: date}
+      end: {type: date}
+    sql: |
+      select coalesce(nullif(trim(account_manager), ''), 'Unassigned') as talent_partner,
+             count(*) filter (where is_placement_event) as placements,
+             coalesce(sum(usd_revenue), 0) as revenue_usd
+      from placements
+      where closed_date between :start and :end
+      group by 1
+      order by placements desc, revenue_usd desc, talent_partner
+
+  open_roles_by_client:
+    description: >
+      Roles open right now per client (status Open, guarantees left out) and
+      their expected payout. A snapshot of today.
+    source: Master Dash
+    unit: count
+    kind: rows
+    freshness: event
+    sql: |
+      select client,
+             count(*) as open_roles,
+             coalesce(sum(expected_payout_usd), 0) as pipeline_usd
+      from roles
+      where lower(trim(status)) = 'open'
+        and not coalesce(is_guarantee, false)
+      group by client
+      order by pipeline_usd desc, client
+
+  clients_without_role_in_months:
+    description: >
+      Clients whose most recent role was opened at least the given number of
+      months before the end date, with their lifetime placements and Direct
+      Hire revenue: candidates for a reactivation call.
+    source: Master Dash
+    unit: count
+    kind: rows
+    freshness: event
+    params:
+      end: {type: date}
+      months: {type: int}
+    sql: |
+      with last_role as (
+        select client, max(request_date) as last_request
+        from roles
+        group by client
+      ),
+      history as (
+        select client,
+               count(*) filter (where is_placement_event) as lifetime_placements,
+               coalesce(sum(usd_revenue), 0) as lifetime_revenue_usd
+        from placements
+        group by client
+      )
+      select l.client,
+             l.last_request,
+             coalesce(h.lifetime_placements, 0) as lifetime_placements,
+             coalesce(h.lifetime_revenue_usd, 0) as lifetime_revenue_usd
+      from last_role l
+      left join history h on h.client = l.client
+      where date_diff('month', l.last_request, :end) >= :months
+      order by lifetime_revenue_usd desc, l.client
